@@ -5,15 +5,26 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:server": "tsc --ignoreConfig --outDir .server-build --rootDir src/server --target ES2022 --module NodeNext --moduleResolution NodeNext --skipLibCheck --esModuleInterop src/server/server.ts && node --env-file-if-exists=.env .server-build/server.js",
     "build": "vue-tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:pi": "node --env-file=.env scripts/test-pi-sdk.mjs",
+    "test:pi:request": "node --env-file=.env scripts/test-pi-sdk.mjs --prompt"
   },
   "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
     "@vitejs/plugin-vue": "latest",
+    "express": "^5.3.0",
     "typescript": "latest",
     "vite": "latest",
     "vue": "latest",
     "vue-tsc": "latest"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11"
+  },
+  "allowScripts": {
+    "protobufjs@7.6.6": true
+  }
 }

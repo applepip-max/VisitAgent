@@ -4,7 +4,7 @@ import { computed, ref } from 'vue'
 type Page = 'chat' | 'future'
 type AuthMode = 'login' | 'register'
 interface Message { role: 'user' | 'assistant'; content: string }
-interface Conversation { id: number; title: string; time: string; messages: Message[] }
+interface Conversation { id: string; title: string; updatedAt: string; messages: Message[] }
 
 const isAuthenticated = ref(false)
 const authMode = ref<AuthMode>('login')
@@ -14,10 +14,15 @@ const currentPage = ref<Page>('chat')
 const sidebarOpen = ref(true)
 const input = ref('')
 const isSending = ref(false)
-const activeId = ref(1)
-const conversations = ref<Conversation[]>([
-  { id: 1, title: '欢迎使用 New-Agent', time: '刚刚', messages: [] },
-])
+const activeId = ref('')
+const conversations = ref<Conversation[]>([])
+const modelLabel = ref('等待首次对话')
+const displayName = ref('课程学员')
+const errorMessage = ref('')
+const runId = ref('')
+const runningConversationId = ref('')
+const connectionOk = ref(false)
+const pendingFirstMessage = ref('')
 
 const navigation = [
   { icon: '◇', label: 'Agent 管理' },
@@ -27,10 +32,43 @@ const navigation = [
   { icon: '◉', label: '可观测中心' },
   { icon: '✓', label: '评测中心' },
 ]
-const activeConversation = computed(() => conversations.value.find(item => item.id === activeId.value) ?? conversations.value[0])
-const hasMessages = computed(() => activeConversation.value.messages.length > 0)
+const activeConversation = computed(() => conversations.value.find(item => item.id === activeId.value))
+const hasMessages = computed(() => (activeConversation.value?.messages.length ?? 0) > 0)
 
-function authenticate() {
+async function api<T>(url: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(url, options)
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    throw new Error(body.error || `请求失败 (${response.status})`)
+  }
+  return response.json() as Promise<T>
+}
+
+async function refreshState() {
+  try {
+    const state = await api<{ conversations: Conversation[]; runtime: { model: string } }>('/api/state')
+    const running = conversations.value.find(item => item.id === runningConversationId.value)
+    conversations.value = state.conversations.map(item => item.id === running?.id ? running : item)
+    modelLabel.value = state.runtime.model
+    connectionOk.value = true
+  } catch (error) {
+    connectionOk.value = false
+    errorMessage.value = error instanceof Error ? error.message : '无法连接后端服务'
+  }
+}
+
+async function selectConversation(id: string) {
+  try {
+    const conversation = await api<Conversation>(`/api/conversations/${encodeURIComponent(id)}`)
+    const index = conversations.value.findIndex(item => item.id === id)
+    if (index >= 0 && id !== runningConversationId.value) conversations.value[index] = conversation
+    activeId.value = id
+    currentPage.value = 'chat'
+    errorMessage.value = ''
+  } catch (error) { errorMessage.value = error instanceof Error ? error.message : '获取会话失败' }
+}
+
+async function authenticate() {
   authError.value = ''
   if (!authForm.value.email || !authForm.value.password) {
     authError.value = '请输入邮箱和密码'
@@ -41,14 +79,20 @@ function authenticate() {
     if (authForm.value.password !== authForm.value.confirm) { authError.value = '两次输入的密码不一致'; return }
   }
   isAuthenticated.value = true
+  await refreshState()
+  try { displayName.value = (await api<{ user: { displayName: string } }>('/api/auth/me')).user.displayName } catch { /* 状态接口已提示连接错误 */ }
 }
 
-function newConversation() {
-  const id = Date.now()
-  conversations.value.unshift({ id, title: '新的会话', time: '刚刚', messages: [] })
-  activeId.value = id
-  currentPage.value = 'chat'
-  input.value = ''
+async function newConversation() {
+  try {
+    const conversation = await api<Conversation>('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: '新会话' }) })
+    conversations.value.unshift(conversation)
+    activeId.value = conversation.id
+    currentPage.value = 'chat'
+    input.value = ''
+    errorMessage.value = ''
+    return conversation
+  } catch (error) { errorMessage.value = error instanceof Error ? error.message : '创建会话失败' }
 }
 
 function selectNav() {
@@ -60,20 +104,81 @@ function usePrompt(prompt: string) {
   sendMessage()
 }
 
-function sendMessage() {
+async function sendMessage() {
   const content = input.value.trim()
   if (!content || isSending.value) return
-  const conversation = activeConversation.value
-  conversation.messages.push({ role: 'user', content })
-  if (conversation.title === '新的会话' || conversation.title === '欢迎使用 New-Agent') {
-    conversation.title = content.length > 18 ? `${content.slice(0, 18)}…` : content
-  }
-  input.value = ''
   isSending.value = true
-  window.setTimeout(() => {
-    conversation.messages.push({ role: 'assistant', content: '会话已创建。这里是前端交互占位，后续可将发送逻辑接入 AI 对话、流式响应与会话持久化接口。' })
+  errorMessage.value = ''
+  input.value = ''
+  let conversation: Conversation | undefined
+  let accepted = false
+  let optimisticStart = -1
+  try {
+    if (!activeConversation.value) pendingFirstMessage.value = content
+    conversation = activeConversation.value ?? await newConversation()
+    if (!conversation) return
+    const id = conversation.id
+    runningConversationId.value = id
+    // 取得 Vue 的响应式对象，确保后续流式文本能实时渲染。
+    conversation = conversations.value.find(item => item.id === id)!
+    optimisticStart = conversation.messages.length
+    conversation.messages.push({ role: 'user', content })
+    conversation.messages.push({ role: 'assistant', content: '' })
+    const reply = conversation.messages[conversation.messages.length - 1]!
+    pendingFirstMessage.value = ''
+    const response = await fetch('/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversationId: id, message: content }) })
+    if (!response.ok || !response.body) {
+      const body = await response.json().catch(() => ({}))
+      throw new Error(body.error || `发送失败 (${response.status})`)
+    }
+    accepted = true
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let completed = false
+    const handleFrame = (frame: string) => {
+      let event = 'message'
+      const data: string[] = []
+      for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith('event:')) event = line.slice(6).trim()
+        if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
+      }
+      if (!data.length) return
+      const payload = JSON.parse(data.join('\n'))
+      if (event === 'run') runId.value = payload.id
+      if (event === 'text') reply.content += payload.delta
+      if (event === 'error') throw new Error(payload.message || '生成失败')
+      if (event === 'done') completed = true
+    }
+    while (true) {
+      const chunk = await reader.read()
+      buffer += decoder.decode(chunk.value, { stream: !chunk.done })
+      const frames = buffer.split(/\r?\n\r?\n/)
+      buffer = frames.pop() ?? ''
+      for (const frame of frames) handleFrame(frame)
+      if (chunk.done) break
+    }
+    if (buffer.trim()) handleFrame(buffer)
+    if (!completed) throw new Error('连接已中断，请检查会话记录')
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '发送失败'
+  } finally {
+    pendingFirstMessage.value = ''
+    if (!accepted) {
+      if (conversation && optimisticStart >= 0) conversation.messages.splice(optimisticStart, 2)
+      if (!input.value.trim()) input.value = content
+    }
+    runId.value = ''
+    runningConversationId.value = ''
     isSending.value = false
-  }, 520)
+    if (accepted) await refreshState()
+  }
+}
+
+async function cancelRun() {
+  if (!runId.value) return
+  try { await api(`/api/runs/${encodeURIComponent(runId.value)}/cancel`, { method: 'POST' }) }
+  catch (error) { errorMessage.value = error instanceof Error ? error.message : '停止生成失败' }
 }
 
 function logout() {
@@ -119,19 +224,19 @@ function logout() {
       </nav>
       <div class="history-head"><span>历史</span><button @click="newConversation">新建</button></div>
       <div class="history-list">
-        <button v-for="item in conversations" :key="item.id" class="history-item" :class="{ active: item.id === activeId }" @click="activeId = item.id; currentPage = 'chat'">
+        <button v-for="item in conversations" :key="item.id" class="history-item" :class="{ active: item.id === activeId }" @click="selectConversation(item.id)">
           <span class="history-dot"></span>
-          <span class="history-content"><b>{{ item.title }}</b><small>{{ item.time }}</small></span>
+          <span class="history-content"><b>{{ item.title }}</b><small>{{ new Date(item.updatedAt).toLocaleString() }}</small></span>
         </button>
       </div>
-      <div class="sidebar-footer"><span class="status-dot"></span>服务运行正常</div>
+      <div class="sidebar-footer"><span class="status-dot"></span>{{ connectionOk ? '服务已连接' : '服务未连接' }}</div>
     </aside>
 
     <section class="workspace">
       <header class="topbar">
         <button class="icon-btn menu-btn" @click="sidebarOpen = !sidebarOpen">☰</button>
-        <button class="agent-selector"><span class="brand-mark compact">NA</span><span><b>New-Agent</b><small>AI SDK 尚未接入 · 待配置</small></span><span class="chevron">⌄</span></button>
-        <div class="top-actions"><span class="role-pill">课程学员</span><button class="text-btn">空闲</button><button class="text-btn">深色</button><button class="icon-btn">↻</button><button class="text-btn" @click="logout">退出</button></div>
+        <button class="agent-selector"><span class="brand-mark compact">NA</span><span><b>New-Agent</b><small>{{ modelLabel }}</small></span><span class="chevron">⌄</span></button>
+        <div class="top-actions"><span class="role-pill">{{ displayName }}</span><button class="text-btn">{{ isSending ? '生成中' : '空闲' }}</button><button class="text-btn">深色</button><button class="icon-btn" @click="refreshState">↻</button><button class="text-btn" @click="logout">退出</button></div>
       </header>
 
       <section v-if="currentPage === 'future'" class="future-page">
@@ -139,7 +244,7 @@ function logout() {
       </section>
 
       <section v-else class="chat-page">
-        <div v-if="!hasMessages" class="welcome">
+        <div v-if="!hasMessages && !pendingFirstMessage" class="welcome">
           <div class="command-icon">⌘</div>
           <h1>欢迎使用 <span>New-Agent</span></h1>
           <p>向 New-Agent 提问，或从下方选择一个任务开始会话。</p>
@@ -150,12 +255,14 @@ function logout() {
           </div>
         </div>
         <div v-else class="message-list">
-          <div v-for="(message, index) in activeConversation.messages" :key="index" class="message" :class="message.role"><span class="avatar">{{ message.role === 'user' ? '我' : 'NA' }}</span><div>{{ message.content }}</div></div>
-          <div v-if="isSending" class="message assistant"><span class="avatar">NA</span><div class="typing"><i></i><i></i><i></i></div></div>
+          <div v-if="pendingFirstMessage" class="message user"><span class="avatar">我</span><div>{{ pendingFirstMessage }}</div></div>
+          <div v-if="pendingFirstMessage" class="message assistant" role="status"><span class="avatar">NA</span><div>正在创建会话…</div></div>
+          <div v-for="(message, index) in activeConversation?.messages" :key="index" class="message" :class="message.role"><span class="avatar">{{ message.role === 'user' ? '我' : 'NA' }}</span><div>{{ message.content || (runId ? '正在思考…' : '正在准备会话…') }}</div></div>
         </div>
         <form class="composer" @submit.prevent="sendMessage">
+          <p v-if="errorMessage" class="auth-error" role="alert">{{ errorMessage }}</p>
           <textarea v-model="input" rows="3" placeholder="向 New-Agent 提问，或发起一条任务指令…" @keydown.enter.exact.prevent="sendMessage"></textarea>
-          <div class="composer-footer"><span>Enter 发送 · Shift + Enter 换行</span><button class="send-btn" :disabled="!input.trim() || isSending" type="submit">↑</button></div>
+          <div class="composer-footer"><span>Enter 发送 · Shift + Enter 换行</span><button v-if="isSending" class="text-btn" type="button" :disabled="!runId" @click="cancelRun">停止生成</button><button v-else class="send-btn" :disabled="!input.trim()" type="submit">↑</button></div>
         </form>
       </section>
     </section>
